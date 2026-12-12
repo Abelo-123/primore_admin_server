@@ -122,6 +122,183 @@ if ($route === '/admin/login' && $method === 'POST') {
     exit;
 }
 
+
+// ─── JOADMIN (px main admin) read endpoints ───────────────────────────
+// Authenticated with shared JOADMIN_API_KEY via x-joadmin-api-key header
+// (x-api-key also accepted), timing-safe compare, fail closed when the
+// key is not configured. Read-only: px shows customer data so the owner
+// can send Telebirr/CBE Birr/M-Pesa manually, then mark paid in px.
+// Existing admin-password routes below are unchanged; the three legacy
+// history paths also accept the JOADMIN key when the header is present.
+function joadminProvidedKey($requestData) {
+    $headers = array_change_key_case(getallheaders() ?: [], CASE_LOWER);
+    $key = (string)($headers['x-joadmin-api-key'] ?? $headers['x-api-key'] ?? '');
+    if ($key === '' && isset($_SERVER['HTTP_X_JOADMIN_API_KEY'])) $key = (string)$_SERVER['HTTP_X_JOADMIN_API_KEY'];
+    if ($key === '' && isset($_SERVER['HTTP_X_API_KEY'])) $key = (string)$_SERVER['HTTP_X_API_KEY'];
+    return trim($key);
+}
+function joadminKeyPresent($requestData) {
+    return joadminProvidedKey($requestData) !== '';
+}
+function requireJoadminApiKey($requestData) {
+    $expected = (string)(getEnvVar('JOADMIN_API_KEY', '') ?: '');
+    if ($expected === '') $expected = (string)(getEnvVar('WITHDRAWAL_CALLBACK_API_KEY', '') ?: '');
+    if ($expected === '') {
+        http_response_code(503);
+        echo json_encode(['success' => false, 'error' => 'JOADMIN access not configured']);
+        exit;
+    }
+    $provided = joadminProvidedKey($requestData);
+    if ($provided === '' || !hash_equals($expected, $provided)) {
+        http_response_code(401);
+        echo json_encode(['success' => false, 'error' => 'Unauthorized']);
+        exit;
+    }
+}
+function joadminLimit($requestData) {
+    $limit = isset($requestData['limit']) ? (int)$requestData['limit'] : 50;
+    return max(1, min(200, $limit));
+}
+function joadminResellerSettings($pdo) {
+    $stmt = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('total_deposit','min_rate_multiplier','rate_multiplier','profit_percent','discount_percent','reseller_balance','reseller_balance_primore')");
+    $rows = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+    $base = isset($rows['min_rate_multiplier']) && is_numeric($rows['min_rate_multiplier']) && (float)$rows['min_rate_multiplier'] > 0 ? (float)$rows['min_rate_multiplier'] : 220.0;
+    $sell = isset($rows['rate_multiplier']) && is_numeric($rows['rate_multiplier']) && (float)$rows['rate_multiplier'] >= $base ? (float)$rows['rate_multiplier'] : $base;
+    $profit = isset($rows['profit_percent']) && is_numeric($rows['profit_percent']) ? (float)$rows['profit_percent'] : (($sell / $base - 1) * 100);
+    $balanceRaw = $rows['reseller_balance_primore'] ?? $rows['reseller_balance'] ?? 0;
+    return [
+        'total_deposit' => (float)($rows['total_deposit'] ?? 0),
+        'profit_percent' => $profit,
+        'discount_percent' => isset($rows['discount_percent']) && is_numeric($rows['discount_percent']) ? (float)$rows['discount_percent'] : 0.0,
+        'base_cost_multiplier' => $base,
+        'sell_multiplier' => $sell,
+        '_balance' => (float)number_format((float)$balanceRaw, 2, '.', ''),
+    ];
+}
+function joadminShapeAdminWithdrawal($w) {
+    unset($w['chapa_response']);
+    $w['id'] = (int)$w['id'];
+    $w['local_id'] = (int)$w['id'];
+    $w['amount'] = (float)$w['amount'];
+    $w['method'] = $w['bank_name'] ?? null;
+    $w['customer_name'] = $w['account_name'] ?? null;
+    $w['date'] = $w['created_at'] ?? null;
+    $w['type'] = 'reseller';
+    return $w;
+}
+function joadminShapeCustomerWithdrawal($w) {
+    $w['id'] = (int)$w['id'];
+    $w['amount'] = (float)$w['amount'];
+    $w['method'] = $w['bank_name'] ?? null;
+    $w['account_name'] = $w['full_name'] ?? null;
+    $name = trim(($w['first_name'] ?? '') . ' ' . ($w['last_name'] ?? ''));
+    $w['customer_name'] = $name !== '' ? $name : ($w['full_name'] ?? null);
+    $w['date'] = $w['created_at'] ?? null;
+    $w['type'] = 'customer';
+    return $w;
+}
+function joadminFetchAdminWithdrawals($pdo, $limit, $pendingOnly) {
+    $sql = "SELECT * FROM admin_withdrawals" . ($pendingOnly ? " WHERE status = 'pending'" : "") . " ORDER BY id DESC LIMIT " . (int)$limit;
+    return array_map('joadminShapeAdminWithdrawal', $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC));
+}
+function joadminFetchCustomerWithdrawals($pdo, $limit, $pendingOnly) {
+    $sql = "SELECT w.*, a.username, a.first_name, a.last_name FROM withdrawals w LEFT JOIN auth a ON w.user_id = a.tg_id"
+        . ($pendingOnly ? " WHERE w.status = 'pending'" : "") . " ORDER BY w.id DESC LIMIT " . (int)$limit;
+    return array_map('joadminShapeCustomerWithdrawal', $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC));
+}
+function joadminFetchResellerDeposits($pdo, $limit) {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS reseller_deposits (id INT AUTO_INCREMENT PRIMARY KEY, amount DECIMAL(10,2) NOT NULL, tx_ref VARCHAR(255) NOT NULL UNIQUE, status VARCHAR(50) DEFAULT 'pending', chapa_tx_ref VARCHAR(255) DEFAULT NULL, chapa_response TEXT DEFAULT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, completed_at DATETIME DEFAULT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $rows = $pdo->query("SELECT id, amount, tx_ref, chapa_tx_ref, status, created_at, completed_at FROM reseller_deposits ORDER BY id DESC LIMIT " . (int)$limit)->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($rows as &$d) { $d['id'] = (int)$d['id']; $d['amount'] = (float)$d['amount']; $d['date'] = $d['created_at'] ?? null; $d['method'] = 'Chapa'; $d['type'] = 'reseller'; }
+    return $rows;
+}
+function joadminFetchCustomerDeposits($pdo, $limit) {
+    $rows = $pdo->query("SELECT d.id, d.user_id, d.amount, d.tx_ref, d.status, d.created_at, a.username, a.first_name, a.last_name FROM deposits d LEFT JOIN auth a ON d.user_id = a.tg_id ORDER BY d.id DESC LIMIT " . (int)$limit)->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($rows as &$d) {
+        $d['id'] = (int)$d['id']; $d['amount'] = (float)$d['amount'];
+        $name = trim(($d['first_name'] ?? '') . ' ' . ($d['last_name'] ?? ''));
+        $d['customer_name'] = $name !== '' ? $name : ($d['username'] ?? null);
+        $d['date'] = $d['created_at'] ?? null; $d['method'] = 'Chapa'; $d['type'] = 'customer';
+    }
+    return $rows;
+}
+
+$joadminRoutes = [
+    '/admin/reseller/joadmin/status',
+    '/admin/reseller/joadmin/deposit-history',
+    '/admin/reseller/joadmin/withdrawal-history',
+    '/admin/reseller/joadmin/withdrawal-requests',
+    '/admin/reseller/joadmin/customer-withdrawals',
+    '/admin/reseller/joadmin/customer-deposits',
+    '/admin/reseller/joadmin/history',
+];
+$joadminLegacyRoutes = [
+    '/admin/reseller/deposit/history',
+    '/admin/reseller/withdrawal-history',
+    '/admin/reseller/withdrawal-requests',
+    '/admin/withdrawals',
+];
+if ($method === 'GET' && (in_array($route, $joadminRoutes, true)
+    || (in_array($route, $joadminLegacyRoutes, true) && joadminKeyPresent($requestData)))) {
+    header('Content-Type: application/json');
+    requireJoadminApiKey($requestData);
+    try {
+        $limit = joadminLimit($requestData);
+        $settings = joadminResellerSettings($pdo);
+        $balance = $settings['_balance'] ?? 0.0; unset($settings['_balance']);
+        $base = array_merge([
+            'success' => true,
+            'reseller_id' => (string)(getEnvVar('RESELLER_ID', 'primore') ?: 'primore'),
+            'reseller_balance' => $balance,
+            'reseller_balance_primore' => $balance,
+        ], $settings);
+
+        if ($route === '/admin/reseller/joadmin/status') {
+            echo json_encode($base);
+        } elseif ($route === '/admin/reseller/joadmin/deposit-history' || $route === '/admin/reseller/deposit/history') {
+            echo json_encode(array_merge($base, [
+                'deposits' => joadminFetchResellerDeposits($pdo, $limit),
+                'customer_deposits' => joadminFetchCustomerDeposits($pdo, $limit),
+            ]));
+        } elseif ($route === '/admin/reseller/joadmin/customer-deposits') {
+            echo json_encode(array_merge($base, ['deposits' => joadminFetchCustomerDeposits($pdo, $limit)]));
+        } elseif ($route === '/admin/reseller/joadmin/withdrawal-history' || $route === '/admin/reseller/withdrawal-history') {
+            echo json_encode(array_merge($base, [
+                'withdrawals' => joadminFetchAdminWithdrawals($pdo, $limit, false),
+                'customer_withdrawals' => joadminFetchCustomerWithdrawals($pdo, $limit, false),
+            ]));
+        } elseif ($route === '/admin/reseller/joadmin/customer-withdrawals' || $route === '/admin/withdrawals') {
+            $pendingOnly = isset($requestData['status']) && $requestData['status'] === 'pending';
+            echo json_encode(array_merge($base, ['withdrawals' => joadminFetchCustomerWithdrawals($pdo, $limit, $pendingOnly)]));
+        } elseif ($route === '/admin/reseller/joadmin/withdrawal-requests' || $route === '/admin/reseller/withdrawal-requests') {
+            $resellerPending = joadminFetchAdminWithdrawals($pdo, $limit, true);
+            $customerPending = joadminFetchCustomerWithdrawals($pdo, $limit, true);
+            echo json_encode(array_merge($base, [
+                'withdrawal_requests' => $resellerPending,
+                'withdrawals' => $resellerPending,
+                'customer_withdrawal_requests' => $customerPending,
+                'pending_total' => array_sum(array_column($resellerPending, 'amount')),
+                'customer_pending_total' => array_sum(array_column($customerPending, 'amount')),
+            ]));
+        } else { // joadmin/history combined
+            echo json_encode(array_merge($base, [
+                'deposits' => joadminFetchResellerDeposits($pdo, $limit),
+                'customer_deposits' => joadminFetchCustomerDeposits($pdo, $limit),
+                'withdrawals' => joadminFetchAdminWithdrawals($pdo, $limit, false),
+                'customer_withdrawals' => joadminFetchCustomerWithdrawals($pdo, $limit, false),
+                'withdrawal_requests' => joadminFetchAdminWithdrawals($pdo, $limit, true),
+                'customer_withdrawal_requests' => joadminFetchCustomerWithdrawals($pdo, $limit, true),
+            ]));
+        }
+    } catch (Throwable $e) {
+        error_log('[joadmin-history] ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['success' => false, 'error' => 'Failed to load JOADMIN history']);
+    }
+    exit;
+}
+
+
 // ─── Auth guard for all other /admin/* routes ────────────────────
 if (
     $route !== '/admin/login' && 
