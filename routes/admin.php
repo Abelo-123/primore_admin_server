@@ -7,7 +7,7 @@ require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../auth.php';// Auto-create withdrawals table if it does not exist
 try {
     $pdo->exec("
-        CREATE TABLE IF NOT EXISTS withdrawals (
+        CREATE TABLE IF NOT EXISTS auth (id BIGINT AUTO_INCREMENT PRIMARY KEY, tg_id BIGINT UNIQUE, username VARCHAR(255), first_name VARCHAR(255), last_name VARCHAR(255), balance DECIMAL(15,2) DEFAULT 0, role VARCHAR(50) DEFAULT 'user', last_deposit DECIMAL(15,2) DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"); $pdo->exec("CREATE TABLE IF NOT EXISTS withdrawals (
             id INT AUTO_INCREMENT PRIMARY KEY,
             user_id VARCHAR(255) NOT NULL,
             amount DECIMAL(10, 2) NOT NULL,
@@ -524,13 +524,13 @@ if ($route === '/admin/users' && $method === 'GET') {
         $total = (int)$stmt->fetch()['total'];
 
         // Get rows
-        $dataQuery = "SELECT * FROM auth {$whereClause} ORDER BY {$sortColumn} {$orderDir} LIMIT :limit OFFSET :offset";
+        $dataQuery = "SELECT * FROM auth {$whereClause} ORDER BY {$sortColumn} {$orderDir} LIMIT " . max(0, intval($limit)) . " OFFSET " . max(0, intval($offset)) . "";
         $stmt = $pdo->prepare($dataQuery);
         foreach ($params as $key => $val) {
             $stmt->bindValue(":{$key}", $val, PDO::PARAM_STR);
         }
-        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
-        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        
+        
         $stmt->execute();
         
         $users = array_map('formatUserRow', $stmt->fetchAll());
@@ -687,14 +687,14 @@ if ($route === '/admin/orders' && $method === 'GET') {
             FROM orders o 
             LEFT JOIN auth a ON o.user_id = a.tg_id
             {$whereClause} 
-            ORDER BY o.created_at DESC LIMIT :limit OFFSET :offset
+            ORDER BY o.created_at DESC LIMIT " . max(0, intval($limit)) . " OFFSET " . max(0, intval($offset)) . "
         ";
         $stmt = $pdo->prepare($dataQuery);
         foreach ($params as $key => $val) {
             $stmt->bindValue(":{$key}", $val, PDO::PARAM_STR);
         }
-        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
-        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        
+        
         $stmt->execute();
 
         $orders = array_map('formatOrderRow', $stmt->fetchAll());
@@ -749,14 +749,14 @@ if ($route === '/admin/deposits' && $method === 'GET') {
             FROM deposits d 
             LEFT JOIN auth a ON d.user_id = a.tg_id
             {$whereClause} 
-            ORDER BY d.created_at DESC LIMIT :limit OFFSET :offset
+            ORDER BY d.created_at DESC LIMIT " . max(0, intval($limit)) . " OFFSET " . max(0, intval($offset)) . "
         ";
         $stmt = $pdo->prepare($dataQuery);
         foreach ($params as $key => $val) {
             $stmt->bindValue(":{$key}", $val, PDO::PARAM_STR);
         }
-        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
-        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        
+        
         $stmt->execute();
 
         $deposits = array_map('formatDepositRow', $stmt->fetchAll());
