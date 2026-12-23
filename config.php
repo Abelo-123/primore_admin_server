@@ -68,7 +68,7 @@ try {
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
     ];
-    $pdo = new PDO($dsn, $dbUser, $dbPass, $options);
+    if (in_array(strtolower((string) getEnvVar('DB_SSL', '')), ['1', 'true', 'yes', 'on'], true)) { if (defined('PDO::MYSQL_ATTR_SSL_MODE')) { $options[PDO::MYSQL_ATTR_SSL_MODE] = 'REQUIRED'; } if (file_exists('/etc/ssl/certs/ca-certificates.crt')) { $options[PDO::MYSQL_ATTR_SSL_CA] = '/etc/ssl/certs/ca-certificates.crt'; } if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) { $options[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false; } } $pdo = new PDO($dsn, $dbUser, $dbPass, $options);
 } catch (PDOException $e) {
     header('Content-Type: application/json');
     http_response_code(500);
